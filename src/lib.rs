@@ -26,32 +26,14 @@ fn expand_api_dto(input: TokenStream) -> TokenStream {
 
     if let Fields::Named(fields) = &mut item.fields {
         for field in &mut fields.named {
-            let mut schema_attrs = Vec::new();
-            let mut retained_attrs = Vec::new();
-
+            let mut attrs = Vec::new();
             for attr in std::mem::take(&mut field.attrs) {
-                if attr.path().is_ident("api_property") || attr.path().is_ident("ApiProperty")
-                    || attr.path().is_ident("ApiResponseProperty")
-                    || attr.path().is_ident("api_response_property")
-                {
-                    match schema_attrs_for(&attr, false) {
-                        Ok(attrs) => schema_attrs.extend(attrs),
-                        Err(err) => return err.to_compile_error().into(),
-                    }
-                } else if attr.path().is_ident("api_property_optional")
-                    || attr.path().is_ident("ApiPropertyOptional")
-                {
-                    match schema_attrs_for(&attr, true) {
-                        Ok(attrs) => schema_attrs.extend(attrs),
-                        Err(err) => return err.to_compile_error().into(),
-                    }
-                } else {
-                    retained_attrs.push(attr);
+                match expand_property(attr) {
+                    Ok(expanded) => attrs.extend(expanded),
+                    Err(err) => return err.to_compile_error().into(),
                 }
             }
-
-            retained_attrs.extend(schema_attrs);
-            field.attrs = retained_attrs;
+            field.attrs = attrs;
         }
     }
 
@@ -200,6 +182,36 @@ fn ensure_api_schema_derive(item: &mut ItemStruct) {
     if !has_schema {
         item.attrs.push(parse_quote!(#[derive(swagger::ApiSchema)]));
     }
+}
+
+// Field cfg_attr expressions can reach an outer attribute macro unexpanded.
+// Preserve the predicate so rustc remains responsible for feature selection.
+fn expand_property(attr: Attribute) -> Result<Vec<Attribute>> {
+    let path = attr.path();
+    if path.is_ident("ApiPropertyOptional") || path.is_ident("api_property_optional") {
+        return schema_attrs_for(&attr, true);
+    }
+    if path.is_ident("ApiProperty") || path.is_ident("api_property")
+        || path.is_ident("ApiResponseProperty") || path.is_ident("api_response_property")
+    {
+        return schema_attrs_for(&attr, false);
+    }
+    if !path.is_ident("cfg_attr") {
+        return Ok(vec![attr]);
+    }
+    let args = attr.parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)?;
+    let mut args = args.into_iter();
+    let Some(condition) = args.next() else {
+        return Err(syn::Error::new_spanned(attr, "expected cfg_attr predicate"));
+    };
+    let mut expanded = Vec::new();
+    for meta in args {
+        for nested in expand_property(parse_quote!(#[#meta]))? {
+            let meta = nested.meta;
+            expanded.push(parse_quote!(#[cfg_attr(#condition, #meta)]));
+        }
+    }
+    Ok(expanded)
 }
 
 fn schema_attrs_for(attr: &Attribute, optional: bool) -> Result<Vec<Attribute>> {
@@ -572,4 +584,25 @@ fn response_property_is_read_only_and_preserves_options() {
     assert!(output.contains("read_only = true"));
     assert!(output.contains("Created"));
     assert!(output.contains("date-time"));
+}
+
+#[cfg(test)]
+#[test]
+fn conditional_properties_preserve_predicates_and_sibling_attributes() {
+    let attrs = expand_property(parse_quote!(
+        #[cfg_attr(feature = "api", ApiPropertyOptional(value_type = String), serde(default))]
+    )).unwrap();
+    assert_eq!(attrs.len(), 2);
+    let expected: Attribute = parse_quote!(
+        #[cfg_attr(feature = "api", schema(value_type = String, required = false))]
+    );
+    let sibling: Attribute = parse_quote!(#[cfg_attr(feature = "api", serde(default))]);
+    assert_eq!(quote!(#(#attrs)*).to_string(), quote!(#expected #sibling).to_string());
+    let nested = expand_property(parse_quote!(
+        #[cfg_attr(unix, cfg_attr(feature = "api", ApiResponseProperty))]
+    )).unwrap();
+    let expected: Attribute = parse_quote!(
+        #[cfg_attr(unix, cfg_attr(feature = "api", schema(read_only = true)))]
+    );
+    assert_eq!(quote!(#(#nested)*).to_string(), quote!(#expected).to_string());
 }
